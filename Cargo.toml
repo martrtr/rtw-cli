@@ -1,6 +1,6 @@
 [package]
 name = "rtw-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.98"
 license = "GPL-3.0-only"
@@ -17,10 +17,10 @@ clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2.2", features = ["pem"] }
 zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
-rintawa-artifacts = { git = "https://github.com/martrtr/rintawa.git", rev = "323fb13bcf8c47ac108d9f240cb9140d95795750" }
+rintawa-artifacts = { git = "https://github.com/martrtr/rintawa.git", rev = "e1bed131026389a9028a7038c06b78a9b706682f" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 toml = "0.9"
-rintawa-sdk = { git = "https://github.com/martrtr/rintawa.git", rev = "323fb13bcf8c47ac108d9f240cb9140d95795750" }
+rintawa-sdk = { git = "https://github.com/martrtr/rintawa.git", rev = "e1bed131026389a9028a7038c06b78a9b706682f" }

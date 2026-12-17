@@ -601,7 +601,7 @@ dependencies = [
 [[package]]
 name = "rintawa-artifacts"
 version = "0.0.1"
-source = "git+https://github.com/martrtr/rintawa.git?rev=323fb13bcf8c47ac108d9f240cb9140d95795750#323fb13bcf8c47ac108d9f240cb9140d95795750"
+source = "git+https://github.com/martrtr/rintawa.git?rev=e1bed131026389a9028a7038c06b78a9b706682f#e1bed131026389a9028a7038c06b78a9b706682f"
 dependencies = [
  "serde",
  "sha2",
@@ -614,7 +614,7 @@ dependencies = [
 [[package]]
 name = "rintawa-sdk"
 version = "0.0.1"
-source = "git+https://github.com/martrtr/rintawa.git?rev=323fb13bcf8c47ac108d9f240cb9140d95795750#323fb13bcf8c47ac108d9f240cb9140d95795750"
+source = "git+https://github.com/martrtr/rintawa.git?rev=e1bed131026389a9028a7038c06b78a9b706682f#e1bed131026389a9028a7038c06b78a9b706682f"
 dependencies = [
  "secrecy",
  "serde",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "rtw-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
