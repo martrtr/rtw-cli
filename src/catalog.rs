@@ -1,0 +1,326 @@
+//! Deterministic catalogs. Only the root is signed. It commits to every byte below it.
+use crate::item::{self, Blob, Listing, MAX_RTW, PAGE, read, slug};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    source: String,
+    channel: String,
+    publishers: BTreeMap<String, u64>,
+}
+pub struct Catalog {
+    config: Option<Config>,
+    pub items: Vec<Listing>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    format: u8,
+    source: String,
+    channel: String,
+    sequence: u64,
+    count: usize,
+    pages: Vec<Blob>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    manifest: String,
+    signature: Option<String>,
+}
+
+fn folders(path: &Path) -> Result<Vec<PathBuf>> {
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "{} must be a real directory",
+        path.display()
+    );
+    let mut entries = vec![];
+    for row in fs::read_dir(path)? {
+        let row = row?;
+        ensure!(
+            row.file_type()?.is_dir() && row.file_name().to_str().is_some_and(slug),
+            "expected a lowercase directory without symlinks at {}",
+            row.path().display()
+        );
+        entries.push(row.path());
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn id(dir: &Path) -> Result<String> {
+    let name = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| slug(s))
+            .map(String::from)
+            .context("expected items/publisher/slug")
+    };
+    Ok(format!(
+        "{}/{}",
+        name(dir.parent().context("missing publisher")?)?,
+        name(dir)?
+    ))
+}
+
+pub fn collect(root: &Path, out: &Path, single: bool) -> Result<Catalog> {
+    ensure!(root.symlink_metadata()?.is_dir(), "expected a directory");
+    if single && root.join("hub.json").try_exists()? {
+        let path = root.canonicalize()?;
+        return Ok(Catalog {
+            config: None,
+            items: vec![item::process(&path, id(&path)?, out)?],
+        });
+    }
+    let config = if root.join("catalog.json").try_exists()? {
+        let cfg: Config = serde_json::from_slice(&read(&root.join("catalog.json"), 16384)?)?;
+        ensure!(
+            slug(&cfg.source)
+                && slug(&cfg.channel)
+                && cfg.publishers.iter().all(|(name, n)| slug(name) && *n != 0),
+            "invalid catalog.json"
+        );
+        Some(cfg)
+    } else {
+        None
+    };
+    let mut items = vec![];
+    for publisher in folders(&root.join("items")).context("expected items/<publisher>/<slug>")? {
+        for dir in folders(&publisher)? {
+            let name = id(&dir)?;
+            let row = item::process(&dir, name, out).with_context(|| dir.display().to_string())?;
+            items.push(row);
+        }
+    }
+    ensure!(!items.is_empty(), "no items");
+    let mut subjects = BTreeSet::new();
+    for row in &items {
+        if let Some(subject) = &row.subject {
+            ensure!(
+                subjects.insert((subject, &row.platform)),
+                "duplicate extension {subject} on {}",
+                row.platform
+            );
+        }
+        ensure!(
+            serde_json::to_vec(row)?.len() + 2 <= PAGE,
+            "{} exceeds the page budget",
+            row.id
+        );
+    }
+    Ok(Catalog { config, items })
+}
+
+impl Catalog {
+    pub fn review(&self, old: &Self, actor: Option<u64>, login: Option<String>) -> Result<()> {
+        let mut trusted = old
+            .config
+            .as_ref()
+            .context("missing base catalog.json")?
+            .clone();
+        let config = self.config.as_ref().context("missing catalog.json")?;
+        if let (Some(id), Some(login)) = (actor, login) {
+            let login = login.to_ascii_lowercase();
+            if self
+                .items
+                .iter()
+                .any(|v| v.id.starts_with(&format!("{login}/")))
+            {
+                trusted.publishers.entry(login).or_insert(id);
+            }
+        }
+        ensure!(
+            config == &trusted,
+            "catalog ownership or settings changed. A first claim must match the PR author's login and numeric ID"
+        );
+        let prior: BTreeMap<_, _> = old.items.iter().map(|v| (&v.id, v)).collect();
+        let current: BTreeSet<_> = self.items.iter().map(|v| &v.id).collect();
+        ensure!(
+            prior.keys().all(|id| current.contains(id)),
+            "item removed or renamed. Maintainer review required"
+        );
+        for row in &self.items {
+            if let Some(before) = prior.get(&row.id) {
+                if *before == row {
+                    continue;
+                }
+                ensure!(
+                    row.content == before.content
+                        && row.subject == before.subject
+                        && row.platform == before.platform,
+                    "{} identity changed",
+                    row.id
+                );
+                ensure!(
+                    row.card.version >= before.card.version,
+                    "{} version regressed",
+                    row.id
+                );
+                if row.file.digest != before.file.digest {
+                    ensure!(
+                        !row.card.changes.is_empty() && row.card.changes != before.card.changes,
+                        "{} needs new release notes",
+                        row.id
+                    );
+                }
+                if row.components != before.components {
+                    println!("Review changed components and permissions for {}", row.id);
+                }
+            }
+            if let Some(actor) = actor {
+                let owner = row.id.split_once('/').unwrap().0;
+                ensure!(
+                    config.publishers.get(owner) == Some(&actor),
+                    "{} requires authorization from the namespace owner",
+                    row.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, out: &Path, sequence: u64, sign: bool) -> Result<()> {
+        let mut pages = vec![];
+        let mut rows = vec![];
+        let mut used = 2;
+        for item in &self.items {
+            let bytes = serde_json::to_vec(item)?.len() + 1;
+            if used + bytes > PAGE && !rows.is_empty() {
+                pages.push(Blob::save(out, &serde_json::to_vec(&rows)?, "json")?);
+                rows.clear();
+                used = 2;
+            }
+            rows.push(item);
+            used += bytes;
+        }
+        pages.push(Blob::save(out, &serde_json::to_vec(&rows)?, "json")?);
+        let root = Index {
+            format: 1,
+            source: self.config.as_ref().map_or("local", |c| &c.source).into(),
+            channel: self.config.as_ref().map_or("main", |c| &c.channel).into(),
+            sequence,
+            count: self.items.len(),
+            pages,
+        };
+        let manifest = serde_json::to_vec(&root)?;
+        let signature = if sign {
+            let cfg = self
+                .config
+                .as_ref()
+                .context("signed catalogs require catalog.json")?;
+            ensure!(sequence > 0, "expected a positive sequence");
+            for row in &self.items {
+                ensure!(
+                    cfg.publishers
+                        .contains_key(row.id.split_once('/').unwrap().0),
+                    "unclaimed publisher for {}",
+                    row.id
+                );
+            }
+            let mut secret = Zeroizing::new(String::new());
+            std::io::stdin().take(4096).read_to_string(&mut secret)?;
+            let key = SigningKey::from_pkcs8_pem(&secret)
+                .context("expected an Ed25519 PKCS#8 PEM on stdin")?;
+            use ed25519_dalek::Signer;
+            Some(STANDARD.encode(key.sign(&manifest).to_bytes()))
+        } else {
+            None
+        };
+        let bytes = serde_json::to_vec(&Envelope {
+            manifest: STANDARD.encode(manifest),
+            signature,
+        })?;
+        ensure!(bytes.len() <= PAGE, "index exceeds metadata budget");
+        fs::write(out.join("index.json"), bytes)?;
+        Ok(())
+    }
+}
+
+pub fn verify(dir: &Path, key: &Path, source: &str, channel: &str, minimum: u64) -> Result<()> {
+    let envelope: Envelope = serde_json::from_slice(&read(&dir.join("index.json"), PAGE as u64)?)?;
+    let Some(encoded) = envelope.signature else {
+        bail!("unsigned preview")
+    };
+    let pk = STANDARD.decode(std::str::from_utf8(&read(key, 128)?)?.trim())?;
+    let key = VerifyingKey::try_from(pk.as_slice())?;
+    let manifest = STANDARD.decode(envelope.manifest)?;
+    key.verify_strict(
+        &manifest,
+        &Signature::from_slice(&STANDARD.decode(encoded)?)?,
+    )?;
+    let root: Index = serde_json::from_slice(&manifest)?;
+    ensure!(
+        root.format == 1
+            && root.sequence >= minimum
+            && root.source == source
+            && root.channel == channel,
+        "unexpected catalog, channel or stale sequence"
+    );
+    let mut ids = BTreeSet::new();
+    for page in root.pages {
+        let items: Vec<Listing> = serde_json::from_slice(&page.load(dir, "json", PAGE as u64)?)?;
+        for row in items {
+            ensure!(ids.insert(row.id), "duplicate item");
+            row.file.load(dir, "rtw", MAX_RTW)?;
+            for picture in row.previews {
+                let ext = if picture.file.ends_with(".png") {
+                    "png"
+                } else {
+                    "webp"
+                };
+                picture.load(dir, ext, 4 * 1024 * 1024)?;
+            }
+        }
+    }
+    ensure!(
+        !ids.is_empty() && ids.len() == root.count,
+        "item count mismatch"
+    );
+    println!(
+        "Verified {} items in {source}/{channel} #{}",
+        ids.len(),
+        root.sequence
+    );
+    Ok(())
+}
+
+pub fn claim() -> Result<()> {
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+        id: u64,
+    }
+    let resp = std::process::Command::new("gh")
+        .args(["api", "user"])
+        .output()
+        .context("install GitHub CLI")?;
+    ensure!(resp.status.success(), "sign in with gh auth login");
+    let user: User = serde_json::from_slice(&resp.stdout)?;
+    let login = user.login.to_ascii_lowercase();
+    ensure!(slug(&login), "unsupported GitHub login");
+    let path = Path::new("catalog.json");
+    let mut cfg: Config = serde_json::from_slice(&read(path, 16384)?)?;
+    if let Some(existing) = cfg.publishers.get(&login) {
+        ensure!(*existing == user.id, "publisher already claimed");
+    } else {
+        cfg.publishers.insert(login.clone(), user.id);
+        let mut file = tempfile::NamedTempFile::new_in(".")?;
+        use std::io::Write;
+        writeln!(file, "{}", serde_json::to_string_pretty(&cfg)?)?;
+        file.persist(path)?;
+    }
+    println!("Publisher {login} · GitHub ID {}", user.id);
+    Ok(())
+}
