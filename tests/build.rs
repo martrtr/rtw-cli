@@ -77,6 +77,13 @@ entry="missing.toml"
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing.toml"));
     assert!(!output.exists());
+
+    fs::write(source.join("missing.toml"), "ui").unwrap();
+    fs::write(source.join("contracts.json"), r#"{"requires":["bad"]}"#).unwrap();
+    assert!(!build(&source, &output).status.success());
+    assert!(!output.exists());
+    fs::write(source.join("contracts.json"), r#"{"requires":["actor@2"]}"#).unwrap();
+    assert!(build(&source, &output).status.success());
 }
 
 #[cfg(unix)]

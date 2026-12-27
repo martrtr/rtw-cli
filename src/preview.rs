@@ -16,18 +16,31 @@ pub fn render(catalog: &Catalog, dir: &Path, out: &Path) -> Result<()> {
     let mut html = String::from(include_str!("preview.html"));
     for row in &catalog.items {
         let mut visual = String::new();
-        for picture in &row.previews {
-            let ext = if picture.file.ends_with(".png") {
-                "png"
-            } else {
-                "webp"
-            };
-            let data = STANDARD.encode(picture.load(dir, ext, 4 * 1024 * 1024)?);
+        let mut avatar = String::new();
+        if let Some(icon) = &row.avatar {
+            let (ext, bytes) = icon.image.media(dir, true)?;
+            let rendering = if icon.pixelated { "pixelated" } else { "auto" };
             write!(
-                visual,
-                r#"<img src="data:image/{ext};base64,{data}" alt="{}">"#,
-                escape(&row.card.name)
+                avatar,
+                r#"<img class="avatar" style="image-rendering:{rendering}" src="data:image/{ext};base64,{}" alt="">"#,
+                STANDARD.encode(bytes)
             )?;
+        }
+        for picture in &row.previews {
+            let (ext, bytes) = picture.media(dir, false)?;
+            let data = STANDARD.encode(bytes);
+            if matches!(ext, "webm" | "mp4") {
+                write!(
+                    visual,
+                    r#"<video controls playsinline preload="none" src="data:video/{ext};base64,{data}"></video>"#
+                )?;
+            } else {
+                write!(
+                    visual,
+                    r#"<img src="data:image/{ext};base64,{data}" alt="{}">"#,
+                    escape(&row.card.name)
+                )?;
+            }
         }
         if let Some(theme) = &row.palette {
             let color = |name: &str, default: &str| {
@@ -51,7 +64,7 @@ pub fn render(catalog: &Catalog, dir: &Path, out: &Path) -> Result<()> {
         }
         write!(
             html,
-            r#"<article>{visual}<section><small>{} · {}</small><h2>{} <em>v{}</em></h2><p>{}</p>"#,
+            r#"<article>{visual}<section><small>{} · {}</small><h2>{avatar}{} <em>v{}</em></h2><p>{}</p>"#,
             escape(&row.id),
             escape(&row.content),
             escape(&row.card.name),

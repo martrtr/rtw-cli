@@ -33,6 +33,29 @@ rtw hub new luna/my-package --from ./my-package.rtw
 
 The first command packs a directory with a root `rtw.toml`. Build any necessary binaries independently first. The second command copies an existing archive, computes its SHA-256 and creates a draft. Fill in the license and summary before checking it. The SDK validates extension descriptors and component entry paths. Content-specific behavior belongs to the owner of each format.
 
+## Local project tools
+
+`rtw project` accepts one JSON object on stdin and writes one JSON reply
+(up to 16 KiB each). Errors have an `error` string. Binding the absolute
+`rtw` executable as a Rintawa native program selects this mode without
+arguments. **Grant this only to trusted development tools.** They can run
+project commands as your OS user and publish via your authenticated GitHub CLI.
+
+- `{"method":"discover","path":"/absolute/repository"}` lists canonical
+  project paths at the root and under `packages/` or one level below the root.
+- `{"method":"scan","paths":["/absolute/project"]}` returns ordered file
+  metadata stamps. A null stamp means that folder could not be scanned.
+- `{"method":"build","path":"/absolute/project"}` packs a ready RTW
+  directory or runs the existing `rtwkit.toml` build command from that folder
+  before packing its artifact root. Requires `RINTAWA_ACTION_CORE` and
+  `RINTAWA_ACTION_HOME`. Imports into the library and returns a digest
+  and stamp, or `stale: true` when files changed during the build.
+- `card` reads a Hub checkout by absolute `root` and `id` (publisher/item).
+  `save` takes the same fields, a library `digest`, the `previous` card hash
+  (null to create) and a `card` with name, version, license, summary, tags
+  and changes. It validates the listing before writing. `publish` requires
+  root, id, previous and digest and runs `hub submit --publish`.
+
 ## Submit to GitHub
 
 Use a topic branch on a fork. See the [author guide](https://github.com/martrtr/rtw-hub#contribute) for publisher registration, previews and release notes.
@@ -57,3 +80,17 @@ rtw hub verify release --source my-hub --channel main --minimum 1 --key hub.pub
 The signing input is an unencrypted PKCS#8 PEM supplied on standard input. Use increasing sequence numbers. Referenced files must be available before exposing the signed root. The verifier checks the pinned key, source, channel, sequence floor, page and object lengths, hashes, entry count and duplicate IDs. It reads a local snapshot and stores no trust decisions.
 
 Run `cargo test --locked` to test the CLI. Licensed under GPL-3.0-only.
+
+## Extension dependencies
+
+An extension may include `contracts.json` at the root of its RTW. The CLI
+checks the file and includes its contents in the signed Hub entry.
+
+```json
+{"provides":["example.story@1"],"requires":["rintawa.character@2"]}
+```
+
+Both arrays are optional. Use exact contract IDs and positive integer versions.
+Declare only required capabilities and ones the extension actually registers.
+Use at most 64 distinct entries and 8192 bytes. Packages can suggest providers
+within the selected scope. Users review the builds and permissions before activation.

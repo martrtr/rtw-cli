@@ -175,6 +175,9 @@ impl Catalog {
                         row.id
                     );
                 }
+                if row.contracts != before.contracts {
+                    println!("Review changed contracts for {}", row.id);
+                }
                 if row.components != before.components {
                     println!("Review changed components and permissions for {}", row.id);
                 }
@@ -274,13 +277,11 @@ pub fn verify(dir: &Path, key: &Path, source: &str, channel: &str, minimum: u64)
         for row in items {
             ensure!(ids.insert(row.id), "duplicate item");
             row.file.load(dir, "rtw", MAX_RTW)?;
+            if let Some(avatar) = row.avatar {
+                avatar.image.media(dir, true)?;
+            }
             for picture in row.previews {
-                let ext = if picture.file.ends_with(".png") {
-                    "png"
-                } else {
-                    "webp"
-                };
-                picture.load(dir, ext, 4 * 1024 * 1024)?;
+                picture.media(dir, false)?;
             }
         }
     }

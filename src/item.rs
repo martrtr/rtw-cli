@@ -108,6 +108,7 @@ struct Input {
     card: Card,
     #[serde(default)]
     previews: Vec<String>,
+    avatar: Option<String>,
     package: Package,
     #[serde(default)]
     platform: Option<String>,
@@ -123,7 +124,11 @@ pub struct Listing {
     pub platform: String,
     pub subject: Option<String>,
     pub components: Vec<ComponentDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contracts: Option<Contracts>,
     pub previews: Vec<Blob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<Avatar>,
     pub palette: Option<Theme>,
     pub file: Blob,
 }
@@ -161,29 +166,98 @@ fn validate_theme(bytes: &[u8]) -> Result<Theme> {
     Ok(theme)
 }
 
-fn image(dir: &Path, path: &str, out: &Path) -> Result<Blob> {
-    ensure!(
-        path.ends_with(".webp") || path.ends_with(".png"),
-        "expected PNG or WebP"
-    );
-    let bytes = read(&dir.join(path), 4 * 1024 * 1024)?;
-    let mut decoder = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Avatar {
+    pub image: Blob,
+    pub pixelated: bool,
+}
+
+const ICON: u64 = 256 * 1024;
+const PICTURE: u64 = 4 * 1024 * 1024;
+const CLIP: u64 = 8 * 1024 * 1024;
+
+fn extension(name: &str) -> Result<&str> {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .context("missing media extension")
+}
+
+fn limit(ext: &str, avatar: bool) -> Result<u64> {
+    match ext {
+        "png" | "webp" => Ok(if avatar { ICON } else { PICTURE }),
+        "webm" | "mp4" if !avatar => Ok(CLIP),
+        _ => bail!("unsupported Hub media type"),
+    }
+}
+
+impl Blob {
+    pub fn media(&self, dir: &Path, avatar: bool) -> Result<(&str, Vec<u8>)> {
+        let ext = extension(&self.file)?;
+        Ok((ext, self.load(dir, ext, limit(ext, avatar)?)?))
+    }
+}
+
+fn raster(bytes: &[u8], edge: u32) -> Result<&'static str> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let ext = match decoder.format() {
+        Some(ImageFormat::Png) => "png",
+        Some(ImageFormat::WebP) => "webp",
+        _ => bail!("expected PNG or WebP"),
+    };
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(3840);
-    limits.max_image_height = Some(3840);
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
     limits.max_alloc = Some(64 * 1024 * 1024);
     decoder.limits(limits);
-    let ext = if path.ends_with(".png") {
-        "png"
-    } else {
-        "webp"
-    };
-    ensure!(
-        decoder.format() == ImageFormat::from_extension(ext),
-        "preview file type mismatch"
-    );
     decoder.decode()?;
+    Ok(ext)
+}
+
+fn media(dir: &Path, name: &str, out: &Path, avatar: bool) -> Result<Blob> {
+    ensure!(local(name), "expected a local media filename");
+    let ext = extension(name)?;
+    let bytes = read(&dir.join(name), limit(ext, avatar)?)?;
+    // Check the container without invoking an external decoder on PR input.
+    let valid = match ext {
+        "mp4" => {
+            bytes.get(4..8) == Some(b"ftyp")
+                && bytes.windows(4).any(|b| b == b"moov")
+                && bytes.windows(4).any(|b| b == b"mdat")
+        }
+        "webm" => {
+            bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+                && bytes[..bytes.len().min(4096)]
+                    .windows(4)
+                    .any(|b| b == b"webm")
+                && bytes.windows(4).any(|b| b == [0x18, 0x53, 0x80, 0x67])
+        }
+        _ => raster(&bytes, if avatar { 1024 } else { 3840 })? == ext,
+    };
+    ensure!(valid, "media file type mismatch");
     Blob::save(out, &bytes, ext)
+}
+
+fn embedded_icon(
+    archive: &mut rintawa_artifacts::RtwArchive,
+    out: &Path,
+) -> Result<Option<Avatar>> {
+    use rintawa_artifacts::ArtifactPath;
+    let path = ArtifactPath::parse("package-presentation.json")?;
+    if !archive.contains(&path) {
+        return Ok(None);
+    }
+    let data: serde_json::Value =
+        serde_json::from_slice(&archive.read_with_limit(&path, 16 * 1024)?)?;
+    let Some(name) = data["icon"]["path"].as_str() else {
+        return Ok(None);
+    };
+    let bytes = archive.read_with_limit(&ArtifactPath::parse(name)?, ICON)?;
+    let image = Blob::save(out, &bytes, raster(&bytes, 1024)?)?;
+    Ok(Some(Avatar {
+        image,
+        pixelated: data["icon"]["rendering"] == "pixelated",
+    }))
 }
 
 fn local(path: &str) -> bool {
@@ -247,7 +321,10 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
             .into_string()
             .map_err(|_| anyhow::anyhow!("non-UTF8 file"))?;
         ensure!(
-            name == "hub.json" || name == *source || input.previews.contains(&name),
+            name == "hub.json"
+                || name == *source
+                || input.previews.contains(&name)
+                || input.avatar.as_ref() == Some(&name),
             "unlisted file {name}"
         );
     }
@@ -272,6 +349,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
     let mut archive = archive::inspect(&dest, limits)?;
     let content = archive.manifest().content.to_string();
     let mut components = vec![];
+    let mut contracts = None;
     let mut subject = None;
     let mut palette = None;
     match content.as_str() {
@@ -284,6 +362,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
             ensure!(!m.components.is_empty(), "empty extension");
             subject = Some(m.id.as_str().to_owned());
             components = m.components;
+            contracts = archive::contracts(&mut archive)?;
         }
         THEME => {
             let entry = archive.manifest().entry.clone();
@@ -295,10 +374,17 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         }
         _ => {}
     }
+    let avatar = match input.avatar {
+        Some(name) => Some(Avatar {
+            image: media(dir, &name, out, true)?,
+            pixelated: false,
+        }),
+        None => embedded_icon(&mut archive, out)?,
+    };
     let previews = input
         .previews
         .iter()
-        .map(|name| image(dir, name, out))
+        .map(|name| media(dir, name, out, false))
         .collect::<Result<_>>()?;
     let file = Blob::save(out, &read(&dest, MAX_RTW)?, "rtw")?;
     Ok(Listing {
@@ -308,7 +394,9 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         platform,
         subject,
         components,
+        contracts,
         previews,
+        avatar,
         palette,
         file,
     })
@@ -346,6 +434,7 @@ pub fn create(id: &str, from: Option<&Path>) -> Result<()> {
         )?;
         if archive.manifest().content.to_string() == EXTENSION {
             let m = archive::extension(&mut archive)?;
+            archive::contracts(&mut archive)?;
             card["version"] = m.version.into();
             card["name"] = m.name.into();
         }
@@ -378,4 +467,52 @@ pub fn create(id: &str, from: Option<&Path>) -> Result<()> {
         dest.display()
     );
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Contracts {
+    #[serde(default)]
+    provides: Vec<String>,
+    #[serde(default)]
+    requires: Vec<String>,
+}
+
+impl Contracts {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: Self = serde_json::from_slice(bytes).context("invalid contracts.json")?;
+        let mut seen = std::collections::BTreeSet::new();
+        for token in value.provides.iter().chain(&value.requires) {
+            let valid = token.split_once('@').is_some_and(|(name, version)| {
+                name.len() <= 128
+                    && !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    && version
+                        .parse::<u32>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == version)
+            });
+            ensure!(
+                valid && seen.insert(token),
+                "invalid or duplicate contract {token}"
+            );
+        }
+        ensure!(seen.len() <= 64, "too many contracts");
+        Ok(value)
+    }
+}
+
+#[test]
+fn versioned_contracts_are_unambiguous() {
+    assert!(Contracts::parse(br#"{"provides":["actor@2"],"requires":["actor@1"]}"#).is_ok());
+    for invalid in [
+        r#"{"requires":["actor"]}"#,
+        r#"{"provides":["actor@0"]}"#,
+        r#"{"requires":["actor@01"]}"#,
+        r#"{"requires":["actor@1"],"provides":["actor@1"]}"#,
+        r#"{"depends":[]}"#,
+    ] {
+        assert!(Contracts::parse(invalid.as_bytes()).is_err());
+    }
 }

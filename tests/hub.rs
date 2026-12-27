@@ -217,3 +217,48 @@ fn reject_css_and_hidden_payloads_in_data_only_themes() {
     .unwrap();
     run(root, &["check"], false);
 }
+
+#[test]
+fn hub_media_are_local_typed_and_content_addressed() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let dir = root.join("items/lin/moon");
+    let avatar = dir.join("avatar.png");
+    image::RgbaImage::new(4, 4).save(&avatar).unwrap();
+    edit(root, "avatar", json!("../avatar.png"));
+    run(root, &["check"], false);
+    edit(root, "avatar", json!("avatar.png"));
+    let clip = dir.join("clip.webm");
+    edit(root, "previews", json!(["clip.webm"]));
+    fs::write(&clip, b"not a video").unwrap();
+    run(root, &["check"], false);
+    fs::write(
+        &clip,
+        b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\x80",
+    )
+    .unwrap();
+    run(root, &["preview"], true);
+    let html = fs::read_to_string(root.join("preview.html")).unwrap();
+    assert!(html.contains("class=\"avatar\"") && html.contains("data:video/webm;base64,"));
+    run(root, &["build", "--sign", "--sequence", "1"], true);
+    let verify = [
+        "verify",
+        "--key",
+        "public",
+        "--source",
+        "example",
+        "--minimum",
+        "1",
+    ];
+    run(root, &verify, true);
+    let media = fs::read_dir(root.join("dist"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|f| f.extension().unwrap() == "webm")
+        .unwrap();
+    fs::write(media, b"modified").unwrap();
+    run(root, &verify, false);
+    edit(root, "avatar", json!("clip.webm"));
+    fs::remove_file(avatar).unwrap();
+    run(root, &["check"], false);
+}

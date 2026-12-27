@@ -43,6 +43,15 @@ pub fn extension(archive: &mut RtwArchive) -> Result<ExtensionManifest> {
     Ok(manifest)
 }
 
+pub fn contracts(archive: &mut RtwArchive) -> Result<Option<crate::item::Contracts>> {
+    let path = archive
+        .entries()
+        .find(|e| e.path.as_str() == "contracts.json")
+        .map(|e| e.path.clone());
+    path.map(|path| crate::item::Contracts::parse(&archive.read_with_limit(&path, 8192)?))
+        .transpose()
+}
+
 pub fn build(source: &Path, out: &Path) -> Result<()> {
     let parent = out
         .parent()
@@ -59,6 +68,7 @@ pub fn build(source: &Path, out: &Path) -> Result<()> {
     let mut rtw = inspect(&staged, limits)?;
     if rtw.manifest().content.to_string() == "rintawa.extension@1" {
         extension(&mut rtw)?;
+        contracts(&mut rtw)?;
     }
     drop(rtw);
     tempfile::TempPath::try_from_path(staged)?

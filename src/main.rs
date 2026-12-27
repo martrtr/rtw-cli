@@ -3,6 +3,7 @@ mod archive;
 mod catalog;
 mod item;
 mod preview;
+mod project;
 mod submit;
 
 use anyhow::{Context, Result, ensure};
@@ -18,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Handle a single local project request on stdin and write a JSON reply.
+    Project,
     /// Pack an RTW directory containing rtw.toml. Never runs build scripts.
     Build {
         #[arg(default_value = ".")]
@@ -98,7 +101,15 @@ enum Hub {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().len() == 1 && std::env::var_os("RINTAWA_ACTION_CORE").is_some() {
+        project::serve();
+        return Ok(());
+    }
     let cmd = match Cli::parse().command {
+        Command::Project => {
+            project::serve();
+            return Ok(());
+        }
         Command::Build { directory, out } => {
             archive::build(&directory, &out)?;
             println!("Built {}", out.display());
