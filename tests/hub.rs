@@ -228,6 +228,15 @@ fn hub_media_are_local_typed_and_content_addressed() {
     edit(root, "avatar", json!("../avatar.png"));
     run(root, &["check"], false);
     edit(root, "avatar", json!("avatar.png"));
+    let still = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
+    for name in ["screen.PNG", "screen.webp", "screen.gif", "screen.JPG"] {
+        still.save(dir.join(name)).unwrap();
+    }
+    fs::write(
+        dir.join("clip.mp4"),
+        include_bytes!("fixtures/hub-preview.mp4"),
+    )
+    .unwrap();
     let clip = dir.join("clip.webm");
     edit(root, "previews", json!(["clip.webm"]));
     fs::write(&clip, b"not a video").unwrap();
@@ -237,9 +246,29 @@ fn hub_media_are_local_typed_and_content_addressed() {
         b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\x80",
     )
     .unwrap();
+    let media = [
+        "screen.PNG",
+        "screen.webp",
+        "screen.gif",
+        "screen.JPG",
+        "clip.mp4",
+        "clip.webm",
+    ];
+    edit(root, "previews", json!(media));
+    run(root, &["check"], true);
     run(root, &["preview"], true);
     let html = fs::read_to_string(root.join("preview.html")).unwrap();
-    assert!(html.contains("class=\"avatar\"") && html.contains("data:video/webm;base64,"));
+    assert!(html.contains("class=\"avatar\""));
+    for mime in [
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/jpeg",
+        "video/mp4",
+        "video/webm",
+    ] {
+        assert!(html.contains(&format!("data:{mime};base64,")), "{mime}");
+    }
     run(root, &["build", "--sign", "--sequence", "1"], true);
     let verify = [
         "verify",
@@ -256,6 +285,10 @@ fn hub_media_are_local_typed_and_content_addressed() {
         .map(|f| f.unwrap().path())
         .find(|f| f.extension().unwrap() == "webm")
         .unwrap();
+    fs::copy(dir.join("screen.gif"), dir.join("wrong.jpeg")).unwrap();
+    edit(root, "previews", json!(["wrong.jpeg"]));
+    run(root, &["check"], false);
+    edit(root, "previews", json!([]));
     fs::write(media, b"modified").unwrap();
     run(root, &verify, false);
     edit(root, "avatar", json!("clip.webm"));

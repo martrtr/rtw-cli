@@ -16,7 +16,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2.2", features = ["pem"] }
 zeroize = "1"
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "gif", "jpeg"] }
 rintawa-artifacts = { git = "https://github.com/martrtr/rintawa.git", rev = "e1bed131026389a9028a7038c06b78a9b706682f" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

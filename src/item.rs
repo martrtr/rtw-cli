@@ -185,7 +185,7 @@ fn extension(name: &str) -> Result<&str> {
 
 fn limit(ext: &str, avatar: bool) -> Result<u64> {
     match ext {
-        "png" | "webp" => Ok(if avatar { ICON } else { PICTURE }),
+        "png" | "webp" | "gif" | "jpeg" => Ok(if avatar { ICON } else { PICTURE }),
         "webm" | "mp4" if !avatar => Ok(CLIP),
         _ => bail!("unsupported Hub media type"),
     }
@@ -203,7 +203,9 @@ fn raster(bytes: &[u8], edge: u32) -> Result<&'static str> {
     let ext = match decoder.format() {
         Some(ImageFormat::Png) => "png",
         Some(ImageFormat::WebP) => "webp",
-        _ => bail!("expected PNG or WebP"),
+        Some(ImageFormat::Gif) => "gif",
+        Some(ImageFormat::Jpeg) => "jpeg",
+        _ => bail!("expected PNG, WebP, GIF or JPEG"),
     };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(edge);
@@ -216,7 +218,11 @@ fn raster(bytes: &[u8], edge: u32) -> Result<&'static str> {
 
 fn media(dir: &Path, name: &str, out: &Path, avatar: bool) -> Result<Blob> {
     ensure!(local(name), "expected a local media filename");
-    let ext = extension(name)?;
+    let suffix = extension(name)?.to_ascii_lowercase();
+    let ext = match suffix.as_str() {
+        "jpg" => "jpeg",
+        ext => ext,
+    };
     let bytes = read(&dir.join(name), limit(ext, avatar)?)?;
     // Check the container without invoking an external decoder on PR input.
     let valid = match ext {
