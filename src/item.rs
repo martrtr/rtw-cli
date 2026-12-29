@@ -2,12 +2,12 @@
 use crate::archive;
 use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, ImageReader};
-use rintawa_artifacts::{ArtifactDigest, RtwLimits, pack_directory};
+use rintawa_artifacts::{ArtifactDigest, ContentType, RtwLimits, pack_directory};
 use rintawa_sdk::manifest::ComponentDescriptor;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read},
     path::Path,
@@ -15,6 +15,10 @@ use std::{
 
 pub const PAGE: usize = 120 * 1024;
 pub const MAX_RTW: u64 = 256 * 1024 * 1024;
+pub const HISTORY_LIMIT: usize = 5;
+pub const VERSION_BYTES: usize = 128;
+// Leave room at submission time for the signed history added during publication.
+const HISTORY_BYTES: usize = 2 * 1024;
 pub const THEME: &str = "rintawa.ui.theme@1";
 pub const EXTENSION: &str = "rintawa.extension@1";
 
@@ -62,12 +66,22 @@ impl Blob {
         })
     }
 
-    pub fn load(&self, dir: &Path, ext: &str, max: u64) -> Result<Vec<u8>> {
+    pub fn check(&self, ext: &str, max: u64) -> Result<()> {
         ensure!(
             self.file == format!("{}.{ext}", self.digest.hex()),
             "unexpected filename for {}",
             self.digest
         );
+        ensure!(
+            (1..=max).contains(&self.bytes),
+            "invalid size for {}",
+            self.file
+        );
+        Ok(())
+    }
+
+    pub fn load(&self, dir: &Path, ext: &str, max: u64) -> Result<Vec<u8>> {
+        self.check(ext, max)?;
         let data = read(&dir.join(&self.file), max)?;
         ensure!(
             data.len() as u64 == self.bytes && ArtifactDigest::sha256(&data) == self.digest,
@@ -131,6 +145,74 @@ pub struct Listing {
     pub avatar: Option<Avatar>,
     pub palette: Option<Theme>,
     pub file: Blob,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoricalBuild>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalBuild {
+    pub version: Version,
+    pub file: Blob,
+}
+
+impl Listing {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.id
+                .split_once('/')
+                .is_some_and(|(owner, name)| slug(owner) && slug(name))
+                && !self.card.name.is_empty()
+                && ContentType::parse(&self.content).is_ok()
+                && (self.content == EXTENSION) == self.subject.is_some()
+                && valid_platform(&self.platform)
+                && self.previews.len() <= 8,
+            "invalid listing {}",
+            self.id
+        );
+        self.file.check("rtw", MAX_RTW)?;
+        if let Some(avatar) = &self.avatar {
+            avatar.image.check_media(true)?;
+        }
+        for preview in &self.previews {
+            preview.check_media(false)?;
+        }
+        ensure!(
+            self.history.len() <= HISTORY_LIMIT,
+            "too much history for {}",
+            self.id
+        );
+        let mut digests = BTreeSet::from([&self.file.digest]);
+        for prior in &self.history {
+            ensure!(
+                prior.version.to_string().len() <= VERSION_BYTES
+                    && digests.insert(&prior.file.digest),
+                "invalid historical build for {}",
+                self.id
+            );
+            prior.file.check("rtw", MAX_RTW)?;
+        }
+        self.check_budgets(0)
+    }
+
+    fn check_budgets(&self, history_headroom: usize) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(self)?.len() + history_headroom + 2 <= PAGE,
+            "{} exceeds the page budget",
+            self.id
+        );
+        // The Hub client excludes these two fields from its listing budget.
+        let mut client_row = serde_json::to_value(self)?;
+        let fields = client_row.as_object_mut().unwrap();
+        fields.remove("components");
+        fields.remove("palette");
+        ensure!(
+            serde_json::to_vec(&client_row)?.len() + history_headroom <= 48 * 1024,
+            "{} exceeds the client listing budget",
+            self.id
+        );
+        Ok(())
+    }
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +274,11 @@ fn limit(ext: &str, avatar: bool) -> Result<u64> {
 }
 
 impl Blob {
+    fn check_media(&self, avatar: bool) -> Result<()> {
+        let ext = extension(&self.file)?;
+        self.check(ext, limit(ext, avatar)?)
+    }
+
     pub fn media(&self, dir: &Path, avatar: bool) -> Result<(&str, Vec<u8>)> {
         let ext = extension(&self.file)?;
         Ok((ext, self.load(dir, ext, limit(ext, avatar)?)?))
@@ -276,6 +363,10 @@ fn local(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn valid_platform(value: &str) -> bool {
+    !value.starts_with('_') && slug(&value.replace('_', "-"))
+}
+
 pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
     let input: Input = serde_json::from_slice(&read(&dir.join("hub.json"), 32 * 1024)?)?;
     ensure!(
@@ -284,6 +375,10 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         input.unknown.keys()
     );
     let card = input.card;
+    ensure!(
+        card.version.to_string().len() <= VERSION_BYTES,
+        "version exceeds {VERSION_BYTES} bytes"
+    );
     ensure!(
         text(&card.name, 128) && text(&card.license, 96) && text(&card.summary, 512),
         "check name, license and summary"
@@ -300,10 +395,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         "expected up to 8 preview filenames"
     );
     let platform = input.platform.unwrap_or_else(|| "any".into());
-    ensure!(
-        slug(&platform.replace('_', "-")) && !platform.starts_with('_'),
-        "invalid platform"
-    );
+    ensure!(valid_platform(&platform), "invalid platform");
     let limits = RtwLimits {
         max_archive_bytes: MAX_RTW,
         max_uncompressed_bytes: 1024 * 1024 * 1024,
@@ -393,7 +485,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         .map(|name| media(dir, name, out, false))
         .collect::<Result<_>>()?;
     let file = Blob::save(out, &read(&dest, MAX_RTW)?, "rtw")?;
-    Ok(Listing {
+    let listing = Listing {
         id,
         card,
         content,
@@ -405,7 +497,12 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         avatar,
         palette,
         file,
-    })
+        history: vec![],
+    };
+    listing
+        .check_budgets(HISTORY_BYTES)
+        .context("reserving room for published history")?;
+    Ok(listing)
 }
 
 pub fn create(id: &str, from: Option<&Path>) -> Result<()> {
@@ -507,6 +604,25 @@ impl Contracts {
         ensure!(seen.len() <= 64, "too many contracts");
         Ok(value)
     }
+}
+
+#[test]
+fn history_headroom_covers_maximum_wire_entries() {
+    let history: Vec<_> = (0..HISTORY_LIMIT)
+        .map(|n| HistoricalBuild {
+            version: format!("1.2.3+{}", "a".repeat(VERSION_BYTES - "1.2.3+".len()))
+                .parse()
+                .unwrap(),
+            file: Blob {
+                digest: ArtifactDigest::sha256(&[n as u8]),
+                file: format!("{n:064x}.rtw"),
+                bytes: MAX_RTW,
+            },
+        })
+        .collect();
+    let empty = serde_json::json!({"current":true});
+    let complete = serde_json::json!({"current":true,"history":history});
+    assert!(complete.to_string().len() - empty.to_string().len() <= HISTORY_BYTES);
 }
 
 #[test]

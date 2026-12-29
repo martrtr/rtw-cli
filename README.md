@@ -79,6 +79,23 @@ rtw hub verify release --source my-hub --channel main --minimum 1 --key hub.pub
 
 The signing input is an unencrypted PKCS#8 PEM supplied on standard input. Use increasing sequence numbers. Referenced files must be available before exposing the signed root. The verifier checks the pinned key, source, channel, sequence floor, page and object lengths, hashes, entry count and duplicate IDs. It reads a local snapshot and stores no trust decisions.
 
+To retain up to five published builds per listing, pass the previous signed index,
+its digest-named JSON pages, and `catalog.json` from its published revision in one
+directory. The builder checks the index against the current catalog's `hub.pub`
+and the exact previous sequence.
+
+```sh
+rtw hub build --sequence 2 --previous previous --previous-sequence 1 --out release
+```
+
+The previous RTW and media files are unnecessary for building. Keep historical
+RTW files available alongside the new objects before publishing the index.
+Offline `hub verify` requires all referenced objects, including historical RTWs.
+Listing versions use SemVer and may be at most 128 bytes.
+Maintainers can withdraw an exact build by adding its `sha256:…` digest to
+`withdrawn` in `catalog.json`. Withdrawn builds cannot appear in active listings
+or carry forward in history.
+
 Run `cargo test --locked` to test the CLI. Licensed under GPL-3.0-only.
 
 ## Extension dependencies

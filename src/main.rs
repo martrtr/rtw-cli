@@ -72,6 +72,12 @@ enum Hub {
         /// Monotonic release sequence.
         #[arg(long)]
         sequence: Option<u64>,
+        /// Previous published index, pages and catalog.json from its trusted revision.
+        #[arg(long, requires_all = ["sequence", "previous_sequence"])]
+        previous: Option<PathBuf>,
+        /// Exact sequence of the previous published index.
+        #[arg(long, requires = "previous")]
+        previous_sequence: Option<u64>,
         /// Read the Ed25519 PKCS#8 PEM signing key from stdin.
         #[arg(long, requires = "sequence")]
         sign: bool,
@@ -131,6 +137,8 @@ fn main() -> Result<()> {
             root,
             out,
             sequence,
+            previous,
+            previous_sequence,
             sign,
         } => {
             ensure!(
@@ -143,7 +151,12 @@ fn main() -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(std::path::Path::new("."));
             let stage = tempfile::tempdir_in(parent)?;
-            let snapshot = catalog::collect(&root, stage.path(), false)?;
+            let mut snapshot = catalog::collect(&root, stage.path(), false)?;
+            if let (Some(previous), Some(previous_sequence), Some(sequence)) =
+                (previous, previous_sequence, sequence)
+            {
+                snapshot.inherit_history(&root, sequence, &previous, previous_sequence)?;
+            }
             snapshot.write(stage.path(), sequence.unwrap_or(0), sign)?;
             fs::rename(stage.path(), &out)
                 .with_context(|| format!("publishing {}", out.display()))?;

@@ -1,6 +1,7 @@
 //! Exercise the same CLI entrypoints as authors and CI with disposable keys.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+use rintawa_artifacts::ArtifactDigest;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -10,6 +11,14 @@ use std::{
 };
 
 fn run(root: &Path, args: &[&str], success: bool) {
+    let signing = args.contains(&"--sign").then(test_key);
+    if let Some(key) = &signing {
+        fs::write(
+            root.join("public"),
+            STANDARD.encode(key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_rtw"))
         .current_dir(root)
         .arg("hub")
@@ -19,13 +28,7 @@ fn run(root: &Path, args: &[&str], success: bool) {
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    if args.contains(&"--sign") {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        fs::write(
-            root.join("public"),
-            STANDARD.encode(key.verifying_key().as_bytes()),
-        )
-        .unwrap();
+    if let Some(key) = signing {
         let pem = key.to_pkcs8_pem(Default::default()).unwrap();
         child
             .stdin
@@ -41,6 +44,13 @@ fn run(root: &Path, args: &[&str], success: bool) {
         "{args:?}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+fn test_key() -> SigningKey {
+    SigningKey::from_bytes(&[7; 32])
+}
+
+fn run_words(root: &Path, args: &str, success: bool) {
+    run(root, &args.split_whitespace().collect::<Vec<_>>(), success);
 }
 fn config(root: &Path, owners: Value) {
     fs::write(
@@ -61,6 +71,291 @@ fn edit(root: &Path, key: &str, value: Value) {
     let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     data[key] = value;
     fs::write(path, data.to_string()).unwrap();
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn index(dir: &Path) -> Value {
+    serde_json::from_slice(
+        &STANDARD
+            .decode(
+                read_json(&dir.join("index.json"))["manifest"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn only_listing(dir: &Path) -> Value {
+    let index = index(dir);
+    assert_eq!(index["count"], 1);
+    read_json(&dir.join(index["pages"][0]["file"].as_str().unwrap()))[0].clone()
+}
+
+fn build_theme(root: &Path, revision: u32, version: &str) {
+    edit(root, "version", json!(version));
+    fs::write(
+        root.join("items/lin/moon/package/theme.json"),
+        json!({"mode":"dark","palette":{"accent":format!("#{revision:06x}")}}).to_string(),
+    )
+    .unwrap();
+}
+
+fn save_previous_config(root: &Path, dir: &Path) {
+    fs::copy(root.join("catalog.json"), dir.join("catalog.json")).unwrap();
+}
+
+fn set_withdrawn(root: &Path, digests: Value) {
+    let path = root.join("catalog.json");
+    let mut config = read_json(&path);
+    config["withdrawn"] = digests;
+    fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn signed_history_keeps_five_exact_builds_and_withdraws_globally() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let mut builds: Vec<Value> = Vec::new();
+    let objects = root.join("objects");
+    fs::create_dir(&objects).unwrap();
+    for sequence in 1..=7 {
+        let version = if sequence <= 3 { "1.0.0" } else { "1.1.0" };
+        build_theme(root, sequence, version);
+        let current = format!("snapshot-{sequence}");
+        let mut args = format!("build --sequence {sequence} --sign --out {current}");
+        if sequence > 1 {
+            let previous = sequence - 1;
+            args.push_str(&format!(
+                " --previous snapshot-{previous} --previous-sequence {previous}"
+            ));
+        }
+        run_words(root, &args, true);
+        // The next build never reads a previous RTW or media object.
+        let dir = root.join(&current);
+        let row = only_listing(&dir);
+        if sequence == 1 {
+            assert!(row.get("history").is_none());
+            fs::copy(root.join("public"), root.join("hub.pub")).unwrap();
+        } else {
+            assert_eq!(
+                row["history"],
+                json!(builds.iter().rev().take(5).collect::<Vec<_>>())
+            );
+        }
+        builds.push(json!({"version": version, "file": row["file"]}));
+        let file = row["file"]["file"].as_str().unwrap();
+        fs::rename(dir.join(file), objects.join(file)).unwrap();
+        save_previous_config(root, &dir);
+    }
+
+    // Republishing the same current bytes must not insert them in history.
+    // A withdrawn digest is removed wherever it appears.
+    let withdrawn = &builds[4]["file"]["digest"];
+    set_withdrawn(root, json!([withdrawn]));
+    run_words(
+        root,
+        "build --sequence 8 --previous snapshot-7 --previous-sequence 7 --sign",
+        true,
+    );
+    let dir = root.join("dist");
+    let row = only_listing(&dir);
+    assert_eq!(row["file"], builds[6]["file"]);
+    assert_eq!(
+        row["history"],
+        json!([builds[5], builds[3], builds[2], builds[1]])
+    );
+    let verify = |success| {
+        run_words(
+            root,
+            "verify --source example --key hub.pub --minimum 8",
+            success,
+        )
+    };
+    verify(false);
+    for historical in row["history"].as_array().unwrap() {
+        let file = historical["file"]["file"].as_str().unwrap();
+        fs::copy(objects.join(file), dir.join(file)).unwrap();
+    }
+    verify(true);
+    let history_file = row["history"][0]["file"]["file"].as_str().unwrap();
+    fs::write(dir.join(history_file), b"damaged").unwrap();
+    verify(false);
+
+    set_withdrawn(root, json!([row["file"]["digest"]]));
+    run(root, &["build", "--out", "fresh"], false);
+    assert!(!root.join("fresh").exists());
+}
+
+#[test]
+fn history_requires_the_authentic_previous_index_and_pages() {
+    let tmp = fixture();
+    let root = tmp.path();
+    run_words(root, "build --sequence 2 --sign --out prior", true);
+    fs::copy(root.join("public"), root.join("hub.pub")).unwrap();
+    let prior = root.join("prior");
+    save_previous_config(root, &prior);
+    for args in [
+        "build --sequence 3 --previous prior",
+        "build --sequence 3 --previous-sequence 2",
+        "build --previous prior --previous-sequence 2",
+        "build --sequence 2 --previous prior --previous-sequence 2",
+        "build --sequence 3 --previous prior --previous-sequence 1",
+    ] {
+        run_words(root, args, false);
+    }
+    let inherit = "build --sequence 3 --previous prior --previous-sequence 2";
+    let check = |success| run_words(root, inherit, success);
+    build_theme(root, 42, "1.0.0");
+    let key = root.join("hub.pub");
+    fs::write(
+        &key,
+        STANDARD.encode(SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes()),
+    )
+    .unwrap();
+    check(false);
+    fs::copy(root.join("public"), &key).unwrap();
+
+    let path = prior.join("index.json");
+    let envelope = read_json(&path);
+    let mut unsigned = envelope.clone();
+    unsigned["signature"] = Value::Null;
+    fs::write(&path, unsigned.to_string()).unwrap();
+    check(false);
+    fs::write(&path, envelope.to_string()).unwrap();
+
+    let index = index(&prior);
+    let page = prior.join(index["pages"][0]["file"].as_str().unwrap());
+    let original = fs::read(&page).unwrap();
+    fs::remove_file(&page).unwrap();
+    check(false);
+    fs::write(&page, b"tampered").unwrap();
+    check(false);
+    fs::write(&page, &original).unwrap();
+
+    let sign_index = |manifest: &Value| {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        let signature = test_key().sign(&bytes);
+        fs::write(&path, json!({"manifest":STANDARD.encode(bytes),"signature":STANDARD.encode(signature.to_bytes())}).to_string()).unwrap();
+    };
+    for (name, value) in [
+        ("count", json!(2)),
+        ("source", json!("other")),
+        ("channel", json!("test")),
+    ] {
+        let mut invalid = index.clone();
+        invalid[name] = value;
+        sign_index(&invalid);
+        check(false);
+    }
+
+    let row = serde_json::from_slice::<Value>(&original).unwrap()[0].clone();
+    let sign_listing = |row: Value| {
+        let bytes = serde_json::to_vec(&[row]).unwrap();
+        let digest = ArtifactDigest::sha256(&bytes);
+        let file = format!("{}.json", digest.hex());
+        fs::write(prior.join(&file), &bytes).unwrap();
+        let mut manifest = index.clone();
+        manifest["pages"][0] = json!({"digest":digest,"file":file,"bytes":bytes.len()});
+        sign_index(&manifest);
+    };
+    let long_version = format!("1.0.0-{}", "a".repeat(128));
+    for history in [
+        json!([{"version":"1.0.0","file":row["file"]}]),
+        json!(
+            (0..6)
+                .map(|i| history_entry(&format!("{i:064x}"), "1.0.0"))
+                .collect::<Vec<_>>()
+        ),
+        json!([history_entry(&"a".repeat(64), &long_version)]),
+    ] {
+        let mut invalid = row.clone();
+        invalid["history"] = history;
+        sign_listing(invalid);
+        check(false);
+    }
+    let mut invalid = row.clone();
+    invalid["card"]["summary"] = json!("a".repeat(48 * 1024));
+    sign_listing(invalid);
+    check(false);
+
+    let mut legacy = row;
+    legacy["card"]["version"] = json!(long_version);
+    sign_listing(legacy);
+    run_words(root, &format!("{inherit} --out skipped-legacy"), true);
+    assert!(
+        only_listing(&root.join("skipped-legacy"))
+            .get("history")
+            .is_none()
+    );
+
+    fs::write(&path, envelope.to_string()).unwrap();
+    check(true);
+    assert!(only_listing(&root.join("dist"))["history"].is_array());
+    edit(root, "version", json!(long_version));
+    run(root, &["check"], false);
+}
+
+fn history_entry(hash: &str, version: &str) -> Value {
+    json!({"version":version,"file":{"digest":format!("sha256:{hash}"),"file":format!("{hash}.rtw"),"bytes":1}})
+}
+
+#[test]
+fn history_clears_on_ownership_or_identity_change_and_cannot_be_submitted() {
+    let tmp = fixture();
+    let root = tmp.path();
+    run_words(root, "build --sequence 1 --sign --out prior", true);
+    fs::copy(root.join("public"), root.join("hub.pub")).unwrap();
+    let prior = root.join("prior");
+    save_previous_config(root, &prior);
+    let build = |out: &str| {
+        run_words(
+            root,
+            &format!("build --sequence 2 --previous prior --previous-sequence 1 --out {out}"),
+            true,
+        );
+        assert!(only_listing(&root.join(out)).get("history").is_none());
+    };
+    build_theme(root, 99, "2.0.0");
+    config(root, json!({"lin":999}));
+    build("new-owner");
+    config(root, json!({}));
+    build("unclaimed");
+    config(root, json!({"lin":123}));
+    fs::write(
+        root.join("items/lin/moon/package/rtw.toml"),
+        "format=1\ncontent='example.book@1'\nentry='theme.json'",
+    )
+    .unwrap();
+    build("new-content");
+    fs::rename(root.join("items/lin/moon"), root.join("items/lin/sun")).unwrap();
+    build("new-listing");
+
+    let base = fixture();
+    let changed = fixture();
+    set_withdrawn(
+        changed.path(),
+        json!([format!("sha256:{}", "a".repeat(64))]),
+    );
+    run(
+        changed.path(),
+        &[
+            "check",
+            "--base",
+            base.path().to_str().unwrap(),
+            "--actor",
+            "123",
+            "--login",
+            "lin",
+        ],
+        false,
+    );
+    edit(changed.path(), "history", json!([]));
+    run(changed.path(), &["check"], false);
 }
 
 #[test]
