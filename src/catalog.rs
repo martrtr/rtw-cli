@@ -256,10 +256,10 @@ impl Catalog {
                 .take(HISTORY_LIMIT)
                 .collect();
         }
-        self.fit_history_contracts()
+        Ok(())
     }
 
-    fn fit_history_contracts(&mut self) -> Result<()> {
+    fn fit_optional_metadata(&mut self) -> Result<()> {
         for item in &mut self.items {
             for index in (0..item.history.len()).rev() {
                 if item.history[index].contracts.is_some() {
@@ -280,14 +280,18 @@ impl Catalog {
 
         // JSON uses one delimiter byte per row plus one extra byte per page.
         // Shrinking rows cannot increase the number of greedily packed pages.
-        for rank in (0..HISTORY_LIMIT).rev() {
+        // Drop older historical declarations before current template indexes.
+        for rank in (0..HISTORY_LIMIT).rev().map(Some).chain([None]) {
             for (index, item) in self.items.iter_mut().enumerate() {
-                if item
-                    .history
-                    .get_mut(rank)
-                    .and_then(|build| build.contracts.take())
-                    .is_some()
-                {
+                let removed = match rank {
+                    Some(rank) => item
+                        .history
+                        .get_mut(rank)
+                        .and_then(|build| build.contracts.take())
+                        .is_some(),
+                    None => item.world_extensions.take().is_some(),
+                };
+                if removed {
                     let size = row_size(item)?;
                     row_bytes -= sizes[index] - size;
                     sizes[index] = size;
@@ -370,7 +374,8 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn write(&self, out: &Path, sequence: u64, sign: bool) -> Result<()> {
+    pub fn write(&mut self, out: &Path, sequence: u64, sign: bool) -> Result<()> {
+        self.fit_optional_metadata()?;
         let sizes: Vec<_> = self
             .items
             .iter()
@@ -468,6 +473,38 @@ fn load_listings(dir: &Path, index: &Index) -> Result<BTreeMap<String, Listing>>
 }
 
 #[test]
+fn full_catalog_omits_whole_world_indexes_even_without_history() {
+    use serde_json::json;
+    let extensions: Vec<_> = (0..128)
+        .map(|i| json!({"subject":"x".repeat(128),"digest":format!("sha256:{i:064x}")}))
+        .collect();
+    let hash = "a".repeat(64);
+    let row = json!({"content":item::WORLD_TEMPLATE, "platform":"any","components":[], "previews":[],
+        "card":{"name":"World","version":"1.0.0","summary":"Discover","license":"MIT"},
+        "file":{"digest":format!("sha256:{hash}"),"file":format!("{hash}.rtw"),"bytes":1},
+        "worldExtensions":extensions});
+    let mut catalog = Catalog {
+        config: None,
+        items: (0..310)
+            .map(|i| {
+                let mut row = row.clone();
+                row["id"] = json!(format!("lin/world-{i}"));
+                serde_json::from_value(row).unwrap()
+            })
+            .collect(),
+    };
+    let output = tempfile::tempdir().unwrap();
+    catalog.write(output.path(), 0, false).unwrap();
+    let retained: Vec<_> = catalog
+        .items
+        .iter()
+        .filter_map(|row| row.world_extensions.as_ref())
+        .collect();
+    assert!((1..310).contains(&retained.len()));
+    assert!(retained.iter().all(|index| index.len() == 128));
+}
+
+#[test]
 fn history_contracts_fit_listing_and_catalog_budgets() {
     use serde_json::json;
 
@@ -493,7 +530,7 @@ fn history_contracts_fit_listing_and_catalog_budgets() {
         items: vec![serde_json::from_value(row.clone()).unwrap()],
     };
     assert!(listing.items[0].check().is_err());
-    listing.fit_history_contracts().unwrap();
+    listing.fit_optional_metadata().unwrap();
     let item = &listing.items[0];
     item.check().unwrap();
     assert!(item.history[HISTORY_LIMIT - 2].contracts.is_some());
@@ -509,7 +546,7 @@ fn history_contracts_fit_listing_and_catalog_budgets() {
             })
             .collect(),
     };
-    catalog.fit_history_contracts().unwrap();
+    catalog.fit_optional_metadata().unwrap();
     let mut retained = 0;
     for item in &catalog.items {
         assert_eq!(serde_json::to_value(&item.contracts).unwrap(), contracts);

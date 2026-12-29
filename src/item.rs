@@ -2,7 +2,7 @@
 use crate::archive;
 use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, ImageReader};
-use rintawa_artifacts::{ArtifactDigest, ContentType, RtwLimits, pack_directory};
+use rintawa_artifacts::{ArtifactDigest, ArtifactPath, ContentType, RtwLimits, pack_directory};
 use rintawa_sdk::manifest::ComponentDescriptor;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -21,6 +21,121 @@ pub const VERSION_BYTES: usize = 128;
 const HISTORY_BYTES: usize = 2 * 1024;
 pub const THEME: &str = "rintawa.ui.theme@1";
 pub const EXTENSION: &str = "rintawa.extension@1";
+pub const WORLD_TEMPLATE: &str = "rintawa.world-template@1";
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum WorldExtension {
+    Build {
+        subject: String,
+        digest: ArtifactDigest,
+    },
+}
+
+fn world_extension_declarations<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<WorldExtension>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+// Read only the fields needed for discovery. The template loader still owns
+// creation and permissions. Untagged struct variants require JSON objects.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TemplateMembership {
+    World {
+        format: u32,
+        components: Vec<TemplateSlot>,
+        #[serde(default)]
+        artifacts: Vec<TemplateArtifact>,
+    },
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TemplateSlot {
+    Slot {
+        artifact: ArtifactDigest,
+        enabled: bool,
+        #[serde(rename = "packageId")]
+        package_id: Option<String>,
+    },
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TemplateArtifact {
+    Embedded {
+        digest: ArtifactDigest,
+        path: ArtifactPath,
+    },
+}
+
+// An incomplete set is unknown. Never infer membership from loose archives,
+// disabled slots, Host requirements or a packageId hint alone.
+fn template_extensions(
+    archive: &mut rintawa_artifacts::RtwArchive,
+    scratch: &Path,
+    limits: RtwLimits,
+) -> Option<Vec<WorldExtension>> {
+    let path = archive.manifest().entry.clone();
+    if path.as_str() != "template.json" {
+        return None;
+    }
+    let TemplateMembership::World {
+        format: 1,
+        components,
+        artifacts,
+    } = serde_json::from_slice(&archive.read_with_limit(&path, 1024 * 1024).ok()?).ok()?
+    else {
+        return None;
+    };
+    if components.len() > 128 {
+        return None;
+    }
+    let mut paths = BTreeMap::new();
+    for TemplateArtifact::Embedded { digest, path } in artifacts {
+        if paths.insert(digest, path).is_some() {
+            return None;
+        }
+    }
+    let mut found = BTreeMap::new();
+    for TemplateSlot::Slot {
+        artifact,
+        enabled,
+        package_id,
+    } in components
+    {
+        if !enabled {
+            continue;
+        }
+        if !found.contains_key(&artifact) {
+            let bytes = archive
+                .read_with_limit(paths.get(&artifact)?, MAX_RTW)
+                .ok()?;
+            if ArtifactDigest::sha256(&bytes) != artifact {
+                return None;
+            }
+            fs::write(scratch, bytes).ok()?;
+            let mut nested = rintawa_artifacts::RtwArchive::open(scratch, limits).ok()?;
+            if nested.manifest().content.to_string() != EXTENSION {
+                return None;
+            }
+            let subject = archive::extension(&mut nested).ok()?.id.as_str().to_owned();
+            if !text(&subject, 128) {
+                return None;
+            }
+            found.insert(artifact.clone(), subject);
+        }
+        if package_id.is_some() && package_id.as_ref() != found.get(&artifact) {
+            return None;
+        }
+    }
+    Some(
+        found
+            .into_iter()
+            .map(|(digest, subject)| WorldExtension::Build { subject, digest })
+            .collect(),
+    )
+}
 
 pub fn slug(value: &str) -> bool {
     (1..=64).contains(&value.len())
@@ -144,6 +259,13 @@ pub struct Listing {
         skip_serializing_if = "Option::is_none"
     )]
     pub contracts: Option<Contracts>,
+    #[serde(
+        default,
+        deserialize_with = "world_extension_declarations",
+        skip_serializing_if = "Option::is_none",
+        rename = "worldExtensions"
+    )]
+    pub world_extensions: Option<Vec<WorldExtension>>,
     pub previews: Vec<Blob>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<Avatar>,
@@ -188,6 +310,21 @@ impl Listing {
             preview.check_media(false)?;
         }
         self.check_contracts(self.contracts.as_ref())?;
+        if let Some(extensions) = &self.world_extensions {
+            let mut seen = BTreeSet::new();
+            ensure!(
+                self.content == WORLD_TEMPLATE
+                    && extensions.len() <= 128
+                    && extensions
+                        .iter()
+                        .all(
+                            |WorldExtension::Build { subject, digest }| text(subject, 128)
+                                && seen.insert(digest)
+                        ),
+                "invalid World extension index for {}",
+                self.id
+            );
+        }
         ensure!(
             self.history.len() <= HISTORY_LIMIT,
             "too much history for {}",
@@ -468,6 +605,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
     let content = archive.manifest().content.to_string();
     let mut components = vec![];
     let mut contracts = None;
+    let mut world_extensions = None;
     let mut subject = None;
     let mut palette = None;
     match content.as_str() {
@@ -481,6 +619,10 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
             subject = Some(m.id.as_str().to_owned());
             components = m.components;
             contracts = archive::contracts(&mut archive)?;
+        }
+        WORLD_TEMPLATE => {
+            world_extensions =
+                template_extensions(&mut archive, &temp.path().join("extension.rtw"), limits);
         }
         THEME => {
             let entry = archive.manifest().entry.clone();
@@ -505,7 +647,7 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         .map(|name| media(dir, name, out, false))
         .collect::<Result<_>>()?;
     let file = Blob::save(out, &read(&dest, MAX_RTW)?, "rtw")?;
-    let listing = Listing {
+    let mut listing = Listing {
         id,
         card,
         content,
@@ -513,12 +655,16 @@ pub fn process(dir: &Path, id: String, out: &Path) -> Result<Listing> {
         subject,
         components,
         contracts,
+        world_extensions,
         previews,
         avatar,
         palette,
         file,
         history: vec![],
     };
+    if listing.world_extensions.is_some() && listing.check_budgets(HISTORY_BYTES).is_err() {
+        listing.world_extensions = None;
+    }
     listing
         .check_budgets(HISTORY_BYTES)
         .context("reserving room for published history")?;
@@ -658,6 +804,42 @@ fn history_headroom_covers_maximum_wire_entries() {
     let empty = serde_json::json!({"current":true});
     let complete = serde_json::json!({"current":true,"history":history});
     assert!(complete.to_string().len() - empty.to_string().len() <= HISTORY_BYTES);
+}
+
+#[test]
+fn world_extension_index_is_only_for_templates_and_has_exact_unique_builds() {
+    let file = |n: u8| {
+        let digest = ArtifactDigest::sha256(&[n]);
+        serde_json::json!({"digest":digest,"file":format!("{}.rtw",digest.hex()),"bytes":1})
+    };
+    let row = serde_json::json!({
+        "id":"lin/world", "content":WORLD_TEMPLATE, "subject":null,"platform":"any",
+        "card":{"name":"World","version":"1.0.0","summary":"","license":"MIT"},
+        "components":[],"previews":[],"palette":null,"file":file(0),"worldExtensions":[]
+    });
+    let check = |value: serde_json::Value| {
+        serde_json::from_value::<Listing>(value).is_ok_and(|item| item.check().is_ok())
+    };
+    assert!(check(row.clone()));
+    let mut row = row;
+    row["worldExtensions"] = serde_json::json!([{"subject":"lin.ext","digest":file(1)["digest"]}]);
+    assert!(check(row.clone()));
+    let first = row["worldExtensions"][0].clone();
+    row["worldExtensions"].as_array_mut().unwrap().push(first);
+    assert!(!check(row.clone()));
+    row["worldExtensions"] = serde_json::json!([{"subject":" ","digest":file(1)["digest"]}]);
+    assert!(!check(row.clone()));
+    row["worldExtensions"] =
+        serde_json::json!([{"subject":"lin.ext","digest":file(1)["digest"],"extra":true}]);
+    assert!(!check(row.clone()));
+    row["worldExtensions"] = serde_json::Value::Null;
+    assert!(!check(row.clone()));
+    row["worldExtensions"] = serde_json::json!([["lin.ext", file(1)["digest"]]]);
+    assert!(!check(row.clone()));
+    row["worldExtensions"] = serde_json::json!([]);
+    row["content"] = serde_json::json!(EXTENSION);
+    row["subject"] = serde_json::json!("lin.ext");
+    assert!(!check(row));
 }
 
 #[test]

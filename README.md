@@ -33,6 +33,8 @@ rtw hub new luna/my-package --from ./my-package.rtw
 
 The first command packs a directory with a root `rtw.toml`. Build any necessary binaries independently first. The second command copies an existing archive, computes its SHA-256 and creates a draft. Fill in the license and summary before checking it. The SDK validates extension descriptors and component entry paths. Content-specific behavior belongs to the owner of each format.
 
+Hub listings for World templates can publish `worldExtensions`, a search index of enabled embedded extension builds. Each entry contains the extension manifest ID in `subject` and its exact archive SHA-256 in `digest`. The CLI derives the complete set from the template archive and verifies each embedded extension. If it cannot verify the set or fit it in the signed catalog, it omits the index. An empty array means the template enables no extensions. This index describes a template's declared components. Installation and World creation still check the archive and the current environment.
+
 ## Local project tools
 
 `rtw project` accepts one JSON object on stdin and writes one JSON reply

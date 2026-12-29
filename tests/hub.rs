@@ -1,7 +1,7 @@
 //! Exercise the same CLI entrypoints as authors and CI with disposable keys.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
-use rintawa_artifacts::ArtifactDigest;
+use rintawa_artifacts::{ArtifactDigest, RtwLimits, pack_directory};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -137,12 +137,7 @@ fn set_withdrawn(root: &Path, digests: Value) {
     fs::write(path, config.to_string()).unwrap();
 }
 
-#[test]
-fn signed_extension_history_preserves_each_exact_declaration() {
-    let tmp = fixture();
-    let root = tmp.path();
-    let package = root.join("items/lin/moon/package");
-    fs::remove_file(package.join("theme.json")).unwrap();
+fn write_extension(package: &Path) {
     fs::write(
         package.join("rtw.toml"),
         "format = 1\ncontent = 'rintawa.extension@1'\nentry = 'descriptor.toml'\n",
@@ -155,6 +150,109 @@ fn signed_extension_history_preserves_each_exact_declaration() {
     )
     .unwrap();
     fs::write(package.join("ui.toml"), "").unwrap();
+}
+
+#[test]
+fn world_template_index_uses_verified_enabled_embedded_builds() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let ext = root.join("extension");
+    fs::create_dir(&ext).unwrap();
+    write_extension(&ext);
+    let package = root.join("items/lin/moon/package");
+    fs::create_dir(package.join("extensions")).unwrap();
+    let embedded = package.join("extensions/preview.rtw");
+    pack_directory(&ext, &embedded, RtwLimits::default()).unwrap();
+    let digest = ArtifactDigest::sha256(&fs::read(&embedded).unwrap());
+    fs::remove_file(package.join("theme.json")).unwrap();
+    fs::write(
+        package.join("rtw.toml"),
+        "format = 1\ncontent = 'rintawa.world-template@1'\nentry = 'template.json'\n",
+    )
+    .unwrap();
+    let descriptor = |format, components: Value, artifacts: Value| {
+        json!({
+            "format":format,"name":"Example World","components":components,
+            "artifacts":artifacts
+        })
+    };
+    let enabled = json!({"artifact":digest,"enabled":true,"packageId":"example.preview"});
+    let disabled = json!({"artifact":digest,"enabled":false,"packageId":"example.preview"});
+    let artifacts = json!([{"digest":digest,"path":"extensions/preview.rtw"}]);
+    let check = |sequence: u8, value: Value, expected: Option<Value>| {
+        fs::write(package.join("template.json"), value.to_string()).unwrap();
+        let output = format!("snapshot-{sequence}");
+        run_words(
+            root,
+            &format!("build --sequence {sequence} --sign --out {output}"),
+            true,
+        );
+        let row = only_listing(&root.join(output));
+        assert_eq!(row.get("worldExtensions").cloned(), expected);
+    };
+    check(
+        1,
+        descriptor(
+            1,
+            json!([enabled.clone(), enabled.clone(), disabled]),
+            artifacts.clone(),
+        ),
+        Some(json!([{"subject":"example.preview","digest":digest}])),
+    );
+    check(
+        2,
+        descriptor(1, json!([disabled]), artifacts.clone()),
+        Some(json!([])),
+    );
+    check(3, descriptor(1, json!([enabled.clone()]), json!([])), None);
+    check(
+        4,
+        descriptor(
+            1,
+            json!([enabled.clone()]),
+            json!([{"digest":ArtifactDigest::sha256(b"wrong"),"path":"extensions/preview.rtw"}]),
+        ),
+        None,
+    );
+    check(5, descriptor(2, json!([enabled]), artifacts.clone()), None);
+    let wrong = ArtifactDigest::sha256(b"other");
+    check(
+        6,
+        descriptor(
+            1,
+            json!([{"artifact":wrong,"enabled":true}]),
+            json!([{"digest":wrong,"path":"extensions/preview.rtw"}]),
+        ),
+        None,
+    );
+    check(
+        7,
+        descriptor(
+            1,
+            json!([enabled,{"artifact":wrong,"enabled":true}]),
+            artifacts.clone(),
+        ),
+        None,
+    );
+    check(
+        8,
+        descriptor(
+            1,
+            json!([{"artifact":digest,"packageId":"different","enabled":true}]),
+            artifacts,
+        ),
+        None,
+    );
+    check(9, json!({"format":1,"components":[]}), Some(json!([])));
+}
+
+#[test]
+fn signed_extension_history_preserves_each_exact_declaration() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let package = root.join("items/lin/moon/package");
+    fs::remove_file(package.join("theme.json")).unwrap();
+    write_extension(&package);
     edit(root, "version", json!("1.0.0"));
 
     let mut history = Vec::new();
