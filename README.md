@@ -111,3 +111,9 @@ Both arrays are optional. Use exact contract IDs and positive integer versions.
 Declare only required capabilities and ones the extension actually registers.
 Use at most 64 distinct entries and 8192 bytes. Packages can suggest providers
 within the selected scope. Users review the builds and permissions before activation.
+
+Historical extension builds can carry the declaration published for that exact
+digest. An absent declaration means its dependencies are unknown. The builder
+can omit older historical declarations to fit catalog size limits while keeping
+the build references. Upgrade the CLI and Packages together before publishing
+snapshots with historical declarations.

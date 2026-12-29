@@ -96,6 +96,27 @@ fn only_listing(dir: &Path) -> Value {
     read_json(&dir.join(index["pages"][0]["file"].as_str().unwrap()))[0].clone()
 }
 
+fn sign_index(dir: &Path, manifest: &Value) {
+    let bytes = serde_json::to_vec(manifest).unwrap();
+    let signature = test_key().sign(&bytes);
+    fs::write(
+        dir.join("index.json"),
+        json!({"manifest":STANDARD.encode(bytes),"signature":STANDARD.encode(signature.to_bytes())})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+fn sign_listing(dir: &Path, index: &Value, row: Value) {
+    let bytes = serde_json::to_vec(&[row]).unwrap();
+    let digest = ArtifactDigest::sha256(&bytes);
+    let file = format!("{}.json", digest.hex());
+    fs::write(dir.join(&file), &bytes).unwrap();
+    let mut manifest = index.clone();
+    manifest["pages"][0] = json!({"digest":digest,"file":file,"bytes":bytes.len()});
+    sign_index(dir, &manifest);
+}
+
 fn build_theme(root: &Path, revision: u32, version: &str) {
     edit(root, "version", json!(version));
     fs::write(
@@ -114,6 +135,94 @@ fn set_withdrawn(root: &Path, digests: Value) {
     let mut config = read_json(&path);
     config["withdrawn"] = digests;
     fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn signed_extension_history_preserves_each_exact_declaration() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let package = root.join("items/lin/moon/package");
+    fs::remove_file(package.join("theme.json")).unwrap();
+    fs::write(
+        package.join("rtw.toml"),
+        "format = 1\ncontent = 'rintawa.extension@1'\nentry = 'descriptor.toml'\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("descriptor.toml"),
+        "id = 'example.preview'\nname = 'Example'\nversion = '1.0.0'\nsdk = '^0.0'\n\
+        [[components]]\nid = 'ui'\nkind = 'ui'\ntarget = 'rintawa.runtime.web-bundle@2'\nentry = 'ui.toml'\n",
+    )
+    .unwrap();
+    fs::write(package.join("ui.toml"), "").unwrap();
+    edit(root, "version", json!("1.0.0"));
+
+    let mut history = Vec::new();
+    let declaration = package.join("contracts.json");
+    for (position, contracts) in [
+        Some(json!({"provides":["actor@1"],"requires":["story@2"]})),
+        None,
+        Some(json!({"provides":[],"requires":[]})),
+        Some(json!({"provides":["actor@2"],"requires":[]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(contracts) = &contracts {
+            fs::write(&declaration, contracts.to_string()).unwrap();
+        } else {
+            fs::remove_file(&declaration).unwrap();
+        }
+        let sequence = position + 1;
+        let current = format!("snapshot-{sequence}");
+        let mut args = format!("build --sequence {sequence} --sign --out {current}");
+        if sequence > 1 {
+            args.push_str(&format!(
+                " --previous snapshot-{position} --previous-sequence {position}"
+            ));
+        }
+        run_words(root, &args, true);
+        let dir = root.join(&current);
+        let row = only_listing(&dir);
+        assert_eq!(row.get("contracts"), contracts.as_ref());
+        if sequence == 1 {
+            fs::copy(root.join("public"), root.join("hub.pub")).unwrap();
+            assert!(row.get("history").is_none());
+        } else {
+            assert_eq!(row["history"], json!(history));
+        }
+        let mut build = json!({"version":"1.0.0","file":row["file"]});
+        if let Some(contracts) = contracts {
+            build["contracts"] = contracts;
+        }
+        history.insert(0, build);
+        save_previous_config(root, &dir);
+    }
+
+    let dir = root.join("snapshot-4");
+    let index = index(&dir);
+    let row = only_listing(&dir);
+    for contracts in [
+        Value::Null,
+        json!([]),
+        json!([[], []]),
+        json!({"depends":[]}),
+        json!({"requires":["actor@01"]}),
+        json!({"provides":["actor@1"],"requires":["actor@1"]}),
+    ] {
+        let mut invalid_current = row.clone();
+        invalid_current["contracts"] = contracts.clone();
+        let mut invalid_history = row.clone();
+        invalid_history["history"][0]["contracts"] = contracts;
+        for invalid in [invalid_current, invalid_history] {
+            sign_listing(&dir, &index, invalid);
+            run_words(
+                root,
+                "build --sequence 5 --previous snapshot-4 --previous-sequence 4",
+                false,
+            );
+        }
+    }
 }
 
 #[test]
@@ -237,11 +346,6 @@ fn history_requires_the_authentic_previous_index_and_pages() {
     check(false);
     fs::write(&page, &original).unwrap();
 
-    let sign_index = |manifest: &Value| {
-        let bytes = serde_json::to_vec(manifest).unwrap();
-        let signature = test_key().sign(&bytes);
-        fs::write(&path, json!({"manifest":STANDARD.encode(bytes),"signature":STANDARD.encode(signature.to_bytes())}).to_string()).unwrap();
-    };
     for (name, value) in [
         ("count", json!(2)),
         ("source", json!("other")),
@@ -249,20 +353,11 @@ fn history_requires_the_authentic_previous_index_and_pages() {
     ] {
         let mut invalid = index.clone();
         invalid[name] = value;
-        sign_index(&invalid);
+        sign_index(&prior, &invalid);
         check(false);
     }
 
     let row = serde_json::from_slice::<Value>(&original).unwrap()[0].clone();
-    let sign_listing = |row: Value| {
-        let bytes = serde_json::to_vec(&[row]).unwrap();
-        let digest = ArtifactDigest::sha256(&bytes);
-        let file = format!("{}.json", digest.hex());
-        fs::write(prior.join(&file), &bytes).unwrap();
-        let mut manifest = index.clone();
-        manifest["pages"][0] = json!({"digest":digest,"file":file,"bytes":bytes.len()});
-        sign_index(&manifest);
-    };
     let long_version = format!("1.0.0-{}", "a".repeat(128));
     for history in [
         json!([{"version":"1.0.0","file":row["file"]}]),
@@ -272,20 +367,21 @@ fn history_requires_the_authentic_previous_index_and_pages() {
                 .collect::<Vec<_>>()
         ),
         json!([history_entry(&"a".repeat(64), &long_version)]),
+        json!([{"version":"1.0.0","file":history_entry(&"a".repeat(64), "1.0.0")["file"],"contracts":{}}]),
     ] {
         let mut invalid = row.clone();
         invalid["history"] = history;
-        sign_listing(invalid);
+        sign_listing(&prior, &index, invalid);
         check(false);
     }
     let mut invalid = row.clone();
     invalid["card"]["summary"] = json!("a".repeat(48 * 1024));
-    sign_listing(invalid);
+    sign_listing(&prior, &index, invalid);
     check(false);
 
     let mut legacy = row;
     legacy["card"]["version"] = json!(long_version);
-    sign_listing(legacy);
+    sign_listing(&prior, &index, legacy);
     run_words(root, &format!("{inherit} --out skipped-legacy"), true);
     assert!(
         only_listing(&root.join("skipped-legacy"))

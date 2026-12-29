@@ -5,7 +5,7 @@ use image::{ImageFormat, ImageReader};
 use rintawa_artifacts::{ArtifactDigest, ContentType, RtwLimits, pack_directory};
 use rintawa_sdk::manifest::ComponentDescriptor;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -138,7 +138,11 @@ pub struct Listing {
     pub platform: String,
     pub subject: Option<String>,
     pub components: Vec<ComponentDescriptor>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "Contracts::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub contracts: Option<Contracts>,
     pub previews: Vec<Blob>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +158,12 @@ pub struct Listing {
 pub struct HistoricalBuild {
     pub version: Version,
     pub file: Blob,
+    #[serde(
+        default,
+        deserialize_with = "Contracts::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub contracts: Option<Contracts>,
 }
 
 impl Listing {
@@ -177,6 +187,7 @@ impl Listing {
         for preview in &self.previews {
             preview.check_media(false)?;
         }
+        self.check_contracts(self.contracts.as_ref())?;
         ensure!(
             self.history.len() <= HISTORY_LIMIT,
             "too much history for {}",
@@ -191,11 +202,20 @@ impl Listing {
                 self.id
             );
             prior.file.check("rtw", MAX_RTW)?;
+            self.check_contracts(prior.contracts.as_ref())?;
         }
         self.check_budgets(0)
     }
 
-    fn check_budgets(&self, history_headroom: usize) -> Result<()> {
+    fn check_contracts(&self, contracts: Option<&Contracts>) -> Result<()> {
+        if let Some(contracts) = contracts {
+            ensure!(self.content == EXTENSION, "contracts require an extension");
+            contracts.check()?;
+        }
+        Ok(())
+    }
+
+    pub fn check_budgets(&self, history_headroom: usize) -> Result<()> {
         ensure!(
             serde_json::to_vec(self)?.len() + history_headroom + 2 <= PAGE,
             "{} exceeds the page budget",
@@ -573,19 +593,33 @@ pub fn create(id: &str, from: Option<&Path>) -> Result<()> {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Contracts {
-    #[serde(default)]
-    provides: Vec<String>,
-    #[serde(default)]
-    requires: Vec<String>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum Contracts {
+    Declaration {
+        #[serde(default)]
+        provides: Vec<String>,
+        #[serde(default)]
+        requires: Vec<String>,
+    },
 }
 
 impl Contracts {
+    fn deserialize_optional<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Self>, D::Error> {
+        Self::deserialize(deserializer).map(Some)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let value: Self = serde_json::from_slice(bytes).context("invalid contracts.json")?;
-        let mut seen = std::collections::BTreeSet::new();
-        for token in value.provides.iter().chain(&value.requires) {
+        value.check()?;
+        Ok(value)
+    }
+
+    fn check(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let Self::Declaration { provides, requires } = self;
+        for token in provides.iter().chain(requires) {
             let valid = token.split_once('@').is_some_and(|(name, version)| {
                 name.len() <= 128
                     && !name.is_empty()
@@ -602,7 +636,7 @@ impl Contracts {
             );
         }
         ensure!(seen.len() <= 64, "too many contracts");
-        Ok(value)
+        Ok(())
     }
 }
 
@@ -618,6 +652,7 @@ fn history_headroom_covers_maximum_wire_entries() {
                 file: format!("{n:064x}.rtw"),
                 bytes: MAX_RTW,
             },
+            contracts: None,
         })
         .collect();
     let empty = serde_json::json!({"current":true});
@@ -629,6 +664,9 @@ fn history_headroom_covers_maximum_wire_entries() {
 fn versioned_contracts_are_unambiguous() {
     assert!(Contracts::parse(br#"{"provides":["actor@2"],"requires":["actor@1"]}"#).is_ok());
     for invalid in [
+        r#"[]"#,
+        r#"[[],[]]"#,
+        r#"{"requires":[],"requires":[]}"#,
         r#"{"requires":["actor"]}"#,
         r#"{"provides":["actor@0"]}"#,
         r#"{"requires":["actor@01"]}"#,

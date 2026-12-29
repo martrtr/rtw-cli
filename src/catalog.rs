@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
+    ops::Range,
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -58,6 +59,28 @@ struct Index {
 
 const MAX_ITEMS: usize = 10_000;
 const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn row_size(item: &Listing) -> Result<usize> {
+    Ok(serde_json::to_vec(item)?.len() + 1)
+}
+
+fn page_ranges(sizes: &[usize]) -> Vec<Range<usize>> {
+    let mut pages = vec![];
+    let mut start = 0;
+    let mut used = 2;
+    for (index, size) in sizes.iter().enumerate() {
+        if used + size > PAGE && index > start {
+            pages.push(start..index);
+            start = index;
+            used = 2;
+        }
+        used += size;
+    }
+    if start != sizes.len() {
+        pages.push(start..sizes.len());
+    }
+    pages
+}
 
 impl Index {
     fn check(&self) -> Result<()> {
@@ -221,6 +244,7 @@ impl Catalog {
                 .then_some(HistoricalBuild {
                     version: before.card.version,
                     file: before.file,
+                    contracts: before.contracts,
                 });
             item.history = previously_current
                 .into_iter()
@@ -231,6 +255,47 @@ impl Catalog {
                 })
                 .take(HISTORY_LIMIT)
                 .collect();
+        }
+        self.fit_history_contracts()
+    }
+
+    fn fit_history_contracts(&mut self) -> Result<()> {
+        for item in &mut self.items {
+            for index in (0..item.history.len()).rev() {
+                if item.history[index].contracts.is_some() {
+                    if item.check_budgets(0).is_ok() {
+                        break;
+                    }
+                    item.history[index].contracts = None;
+                }
+            }
+        }
+
+        let mut sizes: Vec<_> = self.items.iter().map(row_size).collect::<Result<_>>()?;
+        let mut row_bytes: usize = sizes.iter().sum();
+        let limit = MAX_PAGE_BYTES as usize;
+        if row_bytes + page_ranges(&sizes).len() <= limit {
+            return Ok(());
+        }
+
+        // JSON uses one delimiter byte per row plus one extra byte per page.
+        // Shrinking rows cannot increase the number of greedily packed pages.
+        for rank in (0..HISTORY_LIMIT).rev() {
+            for (index, item) in self.items.iter_mut().enumerate() {
+                if item
+                    .history
+                    .get_mut(rank)
+                    .and_then(|build| build.contracts.take())
+                    .is_some()
+                {
+                    let size = row_size(item)?;
+                    row_bytes -= sizes[index] - size;
+                    sizes[index] = size;
+                    if row_bytes < limit && row_bytes + page_ranges(&sizes).len() <= limit {
+                        return Ok(());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -306,21 +371,18 @@ impl Catalog {
     }
 
     pub fn write(&self, out: &Path, sequence: u64, sign: bool) -> Result<()> {
-        let mut pages = vec![];
-        let mut rows = vec![];
-        let mut used = 2;
-        for item in &self.items {
-            item.check()?;
-            let bytes = serde_json::to_vec(item)?.len() + 1;
-            if used + bytes > PAGE && !rows.is_empty() {
-                pages.push(Blob::save(out, &serde_json::to_vec(&rows)?, "json")?);
-                rows.clear();
-                used = 2;
-            }
-            rows.push(item);
-            used += bytes;
-        }
-        pages.push(Blob::save(out, &serde_json::to_vec(&rows)?, "json")?);
+        let sizes: Vec<_> = self
+            .items
+            .iter()
+            .map(|item| {
+                item.check()?;
+                row_size(item)
+            })
+            .collect::<Result<_>>()?;
+        let pages = page_ranges(&sizes)
+            .into_iter()
+            .map(|rows| Blob::save(out, &serde_json::to_vec(&self.items[rows])?, "json"))
+            .collect::<Result<_>>()?;
         let root = Index {
             format: 1,
             source: self.config.as_ref().map_or("local", |c| &c.source).into(),
@@ -403,6 +465,68 @@ fn load_listings(dir: &Path, index: &Index) -> Result<BTreeMap<String, Listing>>
     }
     ensure!(items.len() == index.count, "item count mismatch");
     Ok(items)
+}
+
+#[test]
+fn history_contracts_fit_listing_and_catalog_budgets() {
+    use serde_json::json;
+
+    let version = format!("1.0.0+{}", "a".repeat(VERSION_BYTES - "1.0.0+".len()));
+    let contracts = json!({"provides": (0..64)
+        .map(|token| format!("{}{token:02}@1", "x".repeat(116)))
+        .collect::<Vec<_>>(), "requires": []});
+    let file = |n: usize| {
+        let hash = format!("{n:064x}");
+        json!({"digest":format!("sha256:{hash}"),"bytes":1,"file":format!("{hash}.rtw")})
+    };
+    let history: Vec<_> = (0..HISTORY_LIMIT)
+        .map(|index| json!({"version":version,"file":file(index),"contracts":contracts}))
+        .collect();
+    let row = json!({
+        "id":"lin/example", "content":item::EXTENSION, "subject":"example.ext", "platform":"any",
+        "card":{"name":"Example","version":version,"summary":"a".repeat(240),"license":"MIT"},
+        "components":[], "contracts":contracts, "previews":[], "file":file(HISTORY_LIMIT),
+        "history":history
+    });
+    let mut listing = Catalog {
+        config: None,
+        items: vec![serde_json::from_value(row.clone()).unwrap()],
+    };
+    assert!(listing.items[0].check().is_err());
+    listing.fit_history_contracts().unwrap();
+    let item = &listing.items[0];
+    item.check().unwrap();
+    assert!(item.history[HISTORY_LIMIT - 2].contracts.is_some());
+    assert!(item.history[HISTORY_LIMIT - 1].contracts.is_none());
+
+    let mut catalog = Catalog {
+        config: None,
+        items: (0..240)
+            .map(|index| {
+                let mut row = row.clone();
+                row["id"] = json!(format!("lin/example-{index}"));
+                serde_json::from_value(row).unwrap()
+            })
+            .collect(),
+    };
+    catalog.fit_history_contracts().unwrap();
+    let mut retained = 0;
+    for item in &catalog.items {
+        assert_eq!(serde_json::to_value(&item.contracts).unwrap(), contracts);
+        assert_eq!(item.history.len(), HISTORY_LIMIT);
+        for (index, build) in item.history.iter().enumerate() {
+            assert_eq!(serde_json::to_value(&build.file).unwrap(), file(index));
+            assert_eq!(build.version.to_string(), version);
+            if let Some(value) = &build.contracts {
+                assert_eq!(serde_json::to_value(value).unwrap(), contracts);
+            }
+        }
+        assert!(item.history[HISTORY_LIMIT - 3].contracts.is_some());
+        retained += usize::from(item.history[HISTORY_LIMIT - 2].contracts.is_some());
+    }
+    assert!((1..catalog.items.len()).contains(&retained));
+    let output = tempfile::tempdir().unwrap();
+    catalog.write(output.path(), 0, false).unwrap();
 }
 
 pub fn verify(dir: &Path, key: &Path, source: &str, channel: &str, minimum: u64) -> Result<()> {
