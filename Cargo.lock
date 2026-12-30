@@ -621,8 +621,9 @@ dependencies = [
 [[package]]
 name = "rintawa-artifacts"
 version = "0.0.1"
-source = "git+https://github.com/martrtr/rintawa.git?rev=e1bed131026389a9028a7038c06b78a9b706682f#e1bed131026389a9028a7038c06b78a9b706682f"
+source = "git+https://github.com/martrtr/rintawa.git?rev=3190d11e95bbc171c49cc22c75a557fbd9cfe1a4#3190d11e95bbc171c49cc22c75a557fbd9cfe1a4"
 dependencies = [
+ "flate2",
  "serde",
  "sha2",
  "tempfile",
@@ -634,7 +635,7 @@ dependencies = [
 [[package]]
 name = "rintawa-sdk"
 version = "0.0.1"
-source = "git+https://github.com/martrtr/rintawa.git?rev=e1bed131026389a9028a7038c06b78a9b706682f#e1bed131026389a9028a7038c06b78a9b706682f"
+source = "git+https://github.com/martrtr/rintawa.git?rev=3190d11e95bbc171c49cc22c75a557fbd9cfe1a4#3190d11e95bbc171c49cc22c75a557fbd9cfe1a4"
 dependencies = [
  "secrecy",
  "serde",

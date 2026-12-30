@@ -17,10 +17,10 @@ clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2.2", features = ["pem"] }
 zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png", "webp", "gif", "jpeg"] }
-rintawa-artifacts = { git = "https://github.com/martrtr/rintawa.git", rev = "e1bed131026389a9028a7038c06b78a9b706682f" }
+rintawa-artifacts = { git = "https://github.com/martrtr/rintawa.git", rev = "3190d11e95bbc171c49cc22c75a557fbd9cfe1a4" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 toml = "0.9"
-rintawa-sdk = { git = "https://github.com/martrtr/rintawa.git", rev = "e1bed131026389a9028a7038c06b78a9b706682f" }
+rintawa-sdk = { git = "https://github.com/martrtr/rintawa.git", rev = "3190d11e95bbc171c49cc22c75a557fbd9cfe1a4" }

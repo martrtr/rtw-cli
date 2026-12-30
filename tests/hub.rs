@@ -159,6 +159,22 @@ fn world_template_index_uses_verified_enabled_embedded_builds() {
     let ext = root.join("extension");
     fs::create_dir(&ext).unwrap();
     write_extension(&ext);
+    let descriptor = fs::read_to_string(ext.join("descriptor.toml")).unwrap();
+    let write_manifest = |permission: &str| {
+        fs::write(
+            ext.join("descriptor.toml"),
+            format!(
+                "{descriptor}[[components]]\nid = 'backend'\nkind = 'runtime'\ntarget = 'rintawa.runtime.wasm-component@1'\nentry = 'backend.wasm'\n\
+                [components.permissions]\nruntime = ['{permission}']\n"
+            ),
+        )
+        .unwrap();
+    };
+    // File access is a supported runtime permission on a nested WASM build.
+    // A stale SDK must not erase the template membership because it cannot
+    // parse that otherwise valid manifest.
+    write_manifest("file-access");
+    fs::write(ext.join("backend.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
     let package = root.join("items/lin/moon/package");
     fs::create_dir(package.join("extensions")).unwrap();
     let embedded = package.join("extensions/preview.rtw");
@@ -244,6 +260,19 @@ fn world_template_index_uses_verified_enabled_embedded_builds() {
         None,
     );
     check(9, json!({"format":1,"components":[]}), Some(json!([])));
+    write_manifest("unknown-permission");
+    fs::remove_file(&embedded).unwrap();
+    pack_directory(&ext, &embedded, RtwLimits::default()).unwrap();
+    let unknown = ArtifactDigest::sha256(&fs::read(&embedded).unwrap());
+    check(
+        10,
+        descriptor(
+            1,
+            json!([{"artifact":unknown,"enabled":true,"packageId":"example.preview"}]),
+            json!([{"digest":unknown,"path":"extensions/preview.rtw"}]),
+        ),
+        None,
+    );
 }
 
 #[test]
